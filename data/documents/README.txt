@@ -1,0 +1,1 @@
+Upload PDF, TXT, or MD documents through the web interface to index them for RAG.\n

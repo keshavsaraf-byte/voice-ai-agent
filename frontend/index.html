@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Voice AI Agent</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%23000'/><circle cx='32' cy='32' r='16' fill='%233b82f6'/></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="healthDot" title="System status"></span>
+        <div>
+          <h1>Voice AI Agent</h1>
+          <p class="subtitle" id="healthText">Checking local engine...</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <label class="toggle-chip" title="Automatically stop recording after you finish speaking">
+          <input type="checkbox" id="autoVadToggle" checked>
+          <span>Auto-stop</span>
+        </label>
+        <label class="toggle-chip" title="Minimize text log for a pure voice-focused screen">
+          <input type="checkbox" id="voiceOnlyToggle">
+          <span>Voice-only view</span>
+        </label>
+        <button class="btn-ghost" id="docsBtn" type="button">
+          Docs <span class="badge" id="docsCount">0</span>
+        </button>
+        <button class="btn-ghost" id="newChatBtn" type="button">New chat</button>
+      </div>
+    </header>
+
+    <main class="stage" id="stage">
+      <section class="orb-section">
+        <button class="voice-orb" id="voiceOrb" type="button" aria-label="Start voice recording">
+          <span class="orb-ring" id="orbRing"></span>
+          <span class="orb-core">
+            <svg id="micIcon" viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" x2="12" y1="19" y2="22"/>
+            </svg>
+          </span>
+        </button>
+
+        <div class="status-bar">
+          <span class="status-label" id="statusLabel">Tap the orb or press Space to speak</span>
+          <button class="btn-stop-audio hidden" id="stopAudioBtn" type="button">Stop audio</button>
+        </div>
+
+        <div class="live-caption hidden" id="liveCaption"></div>
+      </section>
+
+      <section class="conversation-panel" id="conversationPanel">
+        <div class="messages" id="messages">
+          <div class="empty-state" id="emptyState">
+            <p class="empty-title">Ask anything by voice or text</p>
+            <p class="empty-sub">Your questions are transcribed locally with Whisper, answered by LangChain + Ollama (with web, Wikipedia, math, time, and your uploaded docs), and spoken back via Pocket TTS.</p>
+            <div class="suggestion-row">
+              <button class="chip" type="button" data-prompt="What is today's date and time?">Today's date &amp; time</button>
+              <button class="chip" type="button" data-prompt="Calculate (144 * 25) + sqrt(625)">Quick math</button>
+              <button class="chip" type="button" data-prompt="Summarize the key points from my uploaded documents">Ask my docs</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="composer-wrap">
+      <form class="composer" id="chatForm">
+        <input
+          id="textInput"
+          type="text"
+          autocomplete="off"
+          placeholder="Or type a message... (Press Space outside input to talk)"
+        >
+        <label class="speak-typed" title="Speak typed replies aloud">
+          <input type="checkbox" id="speakTypedToggle" checked>
+          <span>Speak</span>
+        </label>
+        <button class="btn-primary" id="sendBtn" type="submit">Send</button>
+      </form>
+    </footer>
+  </div>
+
+  <!-- Knowledge Base Drawer -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <aside class="drawer hidden" id="docsDrawer" aria-label="Knowledge Base">
+    <div class="drawer-head">
+      <h2>Knowledge Base (RAG)</h2>
+      <button class="btn-ghost" id="closeDocsBtn" type="button">Close</button>
+    </div>
+    <p class="muted small">Upload PDF, TXT, or MD files. The agent automatically searches them when relevant.</p>
+
+    <label class="dropzone" id="dropzone">
+      <input id="docFileInput" type="file" accept=".pdf,.txt,.md" hidden>
+      <span id="dropzoneText">Click or drop PDF / TXT / MD here</span>
+    </label>
+    <p class="upload-status muted small" id="uploadStatus"></p>
+
+    <div class="doc-list" id="docList"></div>
+  </aside>
+
+  <script src="app.js"></script>
+</body>
+</html>
