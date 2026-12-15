@@ -1,0 +1,12 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/audio/*
+!data/audio/.gitkeep
+data/vector_store/*
+!data/vector_store/.gitkeep
+data/models/*
+data/contacts.json
