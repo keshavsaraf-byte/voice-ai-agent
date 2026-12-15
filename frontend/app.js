@@ -22,6 +22,8 @@ const state = {
   nextPlayTime: 0,
   activeSources: [],
   decodeChain: Promise.resolve(),
+  playbackGen: 0, // bumped on every stop; queued decode/play work from an older generation is dropped
+  pendingDecodes: 0,
   openedTabs: {},
 };
 
@@ -75,23 +77,65 @@ function setOrbState(mode, label) {
   }
 }
 
+// The Stop button is visible whenever the assistant is thinking or speaking.
+function updateStopButton() {
+  el.stopAudioBtn.classList.toggle("hidden", !(state.isBusy || state.isPlayingAudio));
+}
+
 function stopAudioPlayback() {
+  state.playbackGen += 1;
   state.audioQueue.forEach((item) => URL.revokeObjectURL(item.url));
   state.audioQueue = [];
   if (state.currentAudio) {
-    state.currentAudio.pause();
-    state.currentAudio = null;
+    const audio = state.currentAudio;
+    state.currentAudio = null; // cleared first so its onended/onerror can't start the next clip
+    audio.onended = null;
+    audio.onerror = null;
+    audio.pause();
   }
   state.activeSources.forEach((src) => {
+    src.onended = null;
     try { src.stop(); } catch {}
   });
   state.activeSources = [];
   state.nextPlayTime = 0;
+  state.pendingDecodes = 0;
   state.decodeChain = Promise.resolve();
   state.isPlayingAudio = false;
-  el.stopAudioBtn.classList.add("hidden");
+  updateStopButton();
   if (!state.isRecording && !state.isBusy) {
     setOrbState("", "Tap the orb or press Space to speak");
+  }
+}
+
+// Tell the server to stop generating text and speech for this session; dropping the connection
+// alone does not interrupt the model or the speech synthesis that is already running there.
+function cancelServerWork(requestId) {
+  if (!requestId) return;
+  fetch("/api/session/cancel", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: state.sessionId, request_id: requestId }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+// Stop button / Escape: silence audio AND cancel the in-flight request so the model stops
+// generating and no further audio chunks arrive, then wait for the next query.
+function stopEverything() {
+  const controller = state.abortController;
+  if (controller) {
+    controller.stoppedByUser = true;
+    state.abortController = null; // the aborted request must not reset the UI after us
+    controller.abort();
+    cancelServerWork(controller.requestId);
+  }
+  stopAudioPlayback();
+  state.isBusy = false;
+  el.sendBtn.disabled = false;
+  updateStopButton();
+  if (!state.isRecording) {
+    setOrbState("", "Stopped — tap the orb or type to ask again");
   }
 }
 
@@ -133,16 +177,18 @@ function enqueueAudioBase64(b64) {
     return;
   }
 
+  const gen = state.playbackGen;
   state.isPlayingAudio = true;
-  el.stopAudioBtn.classList.remove("hidden");
+  state.pendingDecodes += 1;
+  updateStopButton();
   setOrbState("speaking", "Speaking...");
 
   const bytes = base64ToUint8Array(b64);
   state.decodeChain = state.decodeChain
     .then(async () => {
-      if (!state.isPlayingAudio) return;
+      if (gen !== state.playbackGen) return; // stopped while queued
       const audioBuf = await ctx.decodeAudioData(bytes.buffer.slice(0));
-      if (!state.isPlayingAudio) return;
+      if (gen !== state.playbackGen) return; // stopped while decoding
 
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
@@ -154,19 +200,24 @@ function enqueueAudioBase64(b64) {
 
       state.activeSources.push(src);
       src.onended = () => {
+        if (gen !== state.playbackGen) return;
         state.activeSources = state.activeSources.filter((s) => s !== src);
-        if (state.activeSources.length === 0 && ctx.currentTime >= state.nextPlayTime - 0.03) {
+        // Only go idle when nothing is playing and no later chunk is still being decoded.
+        if (state.activeSources.length === 0 && state.pendingDecodes === 0) {
           state.isPlayingAudio = false;
           state.nextPlayTime = 0;
-          el.stopAudioBtn.classList.add("hidden");
+          updateStopButton();
           if (!state.isRecording && !state.isBusy) {
             setOrbState("", "Tap the orb or press Space to speak");
           }
         }
       };
       src.start(startAt);
+      state.pendingDecodes = Math.max(0, state.pendingDecodes - 1);
     })
     .catch(() => {
+      if (gen !== state.playbackGen) return;
+      state.pendingDecodes = Math.max(0, state.pendingDecodes - 1);
       // Fallback to HTML5 Audio if decodeAudioData fails on a chunk
       const url = base64ToBlobUrl(b64);
       state.audioQueue.push({ url });
@@ -180,7 +231,7 @@ function playNextAudio() {
   if (state.audioQueue.length === 0) {
     state.isPlayingAudio = false;
     state.currentAudio = null;
-    el.stopAudioBtn.classList.add("hidden");
+    updateStopButton();
     if (!state.isRecording && !state.isBusy) {
       setOrbState("", "Tap the orb or press Space to speak");
     }
@@ -191,7 +242,7 @@ function playNextAudio() {
   const audio = new Audio(next.url);
   state.currentAudio = audio;
   state.isPlayingAudio = true;
-  el.stopAudioBtn.classList.remove("hidden");
+  updateStopButton();
   setOrbState("speaking", "Speaking...");
 
   const cleanupAndNext = () => {
@@ -203,6 +254,7 @@ function playNextAudio() {
   audio.onended = cleanupAndNext;
   audio.onerror = cleanupAndNext;
   audio.play().catch(() => {
+    if (state.currentAudio !== audio) return; // stopped by the user, not blocked by the browser
     setOrbState("", "Audio blocked by browser — click Replay on message");
     cleanupAndNext();
   });
@@ -339,9 +391,12 @@ async function runStreamingRequest(url, fetchOptions, { userBubble = null } = {}
   if (state.abortController) {
     state.abortController.abort();
   }
-  state.abortController = new AbortController();
+  const controller = new AbortController();
+  controller.requestId = crypto.randomUUID ? crypto.randomUUID() : `req_${Date.now()}_${Math.random()}`;
+  state.abortController = controller;
   state.isBusy = true;
   el.sendBtn.disabled = true;
+  updateStopButton();
   setOrbState("thinking", "Thinking...");
 
   let userMsg = userBubble;
@@ -351,13 +406,18 @@ async function runStreamingRequest(url, fetchOptions, { userBubble = null } = {}
   const pwaActions = [];
 
   try {
-    const resp = await fetch(url, { ...fetchOptions, signal: state.abortController.signal });
+    const resp = await fetch(url, {
+      ...fetchOptions,
+      headers: { ...(fetchOptions.headers || {}), "X-Request-Id": controller.requestId },
+      signal: controller.signal,
+    });
     if (!resp.ok) {
       const errText = await resp.text();
       throw new Error(errText || `HTTP ${resp.status}`);
     }
 
     await consumeNdjsonStream(resp, (ev) => {
+      if (controller.signal.aborted) return; // stopped: drop anything still in flight
       if (ev.event === "transcript") {
         if (!userMsg) {
           userMsg = appendMessage("user", ev.text);
@@ -410,11 +470,22 @@ async function runStreamingRequest(url, fetchOptions, { userBubble = null } = {}
       appendMessage("error", `Request failed: ${err.message}`);
     }
   } finally {
-    state.isBusy = false;
-    el.sendBtn.disabled = false;
-    state.abortController = null;
-    if (!state.isPlayingAudio && !state.isRecording) {
-      setOrbState("", "Tap the orb or press Space to speak");
+    if (controller.stoppedByUser && assistantMsg) {
+      const note = document.createElement("div");
+      note.className = "msg-meta";
+      note.textContent = "Stopped";
+      assistantMsg.container.appendChild(note);
+    }
+    // Only the request that still owns the UI may reset it; an aborted older request must not
+    // clear the busy state or abort controller of the one that replaced it.
+    if (state.abortController === controller) {
+      state.abortController = null;
+      state.isBusy = false;
+      el.sendBtn.disabled = false;
+      updateStopButton();
+      if (!state.isPlayingAudio && !state.isRecording) {
+        setOrbState("", "Tap the orb or press Space to speak");
+      }
     }
   }
 }
@@ -648,6 +719,7 @@ async function startRecording() {
   stopAudioPlayback();
   if (state.abortController) {
     state.abortController.abort();
+    cancelServerWork(state.abortController.requestId); // barge-in: don't let the old answer run on
   }
 
   try {
@@ -746,7 +818,7 @@ el.voiceOrb.onclick = () => {
   }
 };
 
-el.stopAudioBtn.onclick = stopAudioPlayback;
+el.stopAudioBtn.onclick = stopEverything;
 
 el.voiceOnlyToggle.onchange = () => {
   el.stage.classList.toggle("voice-only", el.voiceOnlyToggle.checked);
@@ -781,6 +853,11 @@ document.querySelectorAll(".chip").forEach((btn) => {
 });
 
 window.addEventListener("keydown", (e) => {
+  if (e.code === "Escape" && (state.isBusy || state.isPlayingAudio)) {
+    e.preventDefault();
+    stopEverything();
+    return;
+  }
   if (e.code !== "Space") return;
   const tag = document.activeElement?.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA") return;
@@ -789,7 +866,8 @@ window.addEventListener("keydown", (e) => {
 });
 
 el.newChatBtn.onclick = async () => {
-  stopAudioPlayback();
+  stopEverything();
+  if (!state.isRecording) setOrbState("", "Tap the orb or press Space to speak");
   try {
     await fetch("/api/session/reset", {
       method: "POST",

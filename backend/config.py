@@ -61,6 +61,10 @@ STT_PROVIDER = os.getenv("STT_PROVIDER", "auto").strip().lower()
 TTS_ENABLED = _env_bool("TTS_ENABLED", True)
 KOKORO_VOICE = os.getenv("KOKORO_VOICE", "af_sarah")
 KOKORO_MODEL_DIR = ROOT_DIR / "data" / "models" / "kokoro"
+# auto = use the full-precision model if it has been downloaded, else the int8 one (much slower on CPU)
+KOKORO_MODEL = os.getenv("KOKORO_MODEL", "auto").strip().lower()  # auto | fp32 | int8
+KOKORO_THREADS = _env_int("KOKORO_THREADS", 0)  # ONNX threads per synthesis worker; 0 = auto
+KOKORO_WORKERS = _env_int("KOKORO_WORKERS", 0)  # sentences synthesized in parallel; 0 = auto
 PRELOAD_MODELS = _env_bool("PRELOAD_MODELS", False)
 
 MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 20)

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 import threading
 
@@ -11,7 +12,9 @@ from backend.api.routes import router
 from backend.config import AUDIO_DIR, KOKORO_VOICE, PRELOAD_MODELS, TTS_ENABLED
 from backend.rag.store import load_store
 from backend.speech.stt import get_whisper
-from backend.speech.tts import cleanup_old_audio, get_tts_model, get_voice_state
+from backend.speech.tts import cleanup_old_audio, get_voice_state, warmup_tts
+
+logger = logging.getLogger(__name__)
 
 
 def _warmup_models() -> None:
@@ -19,11 +22,10 @@ def _warmup_models() -> None:
         get_agent()
         get_whisper()
         if TTS_ENABLED:
-            get_tts_model()
             get_voice_state(KOKORO_VOICE)
             warmup_tts()
     except Exception:
-        pass
+        logger.exception("Model warm-up failed; the first request will load models lazily")
 
 
 @asynccontextmanager

@@ -7,7 +7,7 @@ import threading
 import time
 from uuid import uuid4
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel
@@ -39,6 +39,7 @@ from backend.speech.tts import (
     cleanup_old_audio,
     speak_to_file,
     speak_to_wav_bytes,
+    tts_worker_count,
 )
 
 router = APIRouter()
@@ -52,6 +53,7 @@ class ChatRequest(BaseModel):
 
 class SessionRequest(BaseModel):
     session_id: str = "default"
+    request_id: str = ""  # only used by /session/cancel: the request to stop (empty = all of them)
 
 
 class ContactRequest(BaseModel):
@@ -66,6 +68,50 @@ class ContactImportRequest(BaseModel):
 
 def _ndjson(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False) + "\n"
+
+
+# Streams still running per session ({stop event: request id}). A disconnected client cannot
+# interrupt the blocking queue read in the response generator, so "Stop" is delivered explicitly
+# (POST /api/session/cancel) and a new request supersedes any unfinished one for the same session.
+# Cancels name the request they target, so one that is delayed in transit cannot kill a newer
+# request; a cancel that arrives before its stream has started (e.g. during transcription) is
+# remembered and honoured when the stream registers.
+_ACTIVE_STREAMS: dict[str, dict[threading.Event, str]] = {}
+_CANCELLED_REQUESTS: dict[str, None] = {}  # insertion-ordered, trimmed to the most recent ids
+_MAX_CANCELLED_REMEMBERED = 256
+_ACTIVE_STREAMS_LOCK = threading.Lock()
+
+
+def _register_stream(session_id: str, request_id: str, stop: threading.Event) -> None:
+    with _ACTIVE_STREAMS_LOCK:
+        if request_id and request_id in _CANCELLED_REQUESTS:
+            stop.set()
+        _ACTIVE_STREAMS.setdefault(session_id, {})[stop] = request_id
+
+
+def _unregister_stream(session_id: str, stop: threading.Event) -> None:
+    with _ACTIVE_STREAMS_LOCK:
+        streams = _ACTIVE_STREAMS.get(session_id)
+        if streams is not None:
+            streams.pop(stop, None)
+            if not streams:
+                del _ACTIVE_STREAMS[session_id]
+
+
+def cancel_session_streams(session_id: str, request_id: str = "") -> int:
+    """Stop the named request of a session, or every running stream of it when no id is given."""
+    with _ACTIVE_STREAMS_LOCK:
+        streams = _ACTIVE_STREAMS.get(session_id, {})
+        if request_id:
+            _CANCELLED_REQUESTS[request_id] = None
+            while len(_CANCELLED_REQUESTS) > _MAX_CANCELLED_REMEMBERED:
+                del _CANCELLED_REQUESTS[next(iter(_CANCELLED_REQUESTS))]
+            targets = [event for event, rid in streams.items() if rid == request_id]
+        else:
+            targets = list(streams)
+    for event in targets:
+        event.set()
+    return len(targets)
 
 
 def _check_ollama_status() -> dict:
@@ -107,6 +153,7 @@ def _stream_agent_and_tts(
     t_start: float,
     stt_ms: int = 0,
     transcript_event: dict | None = None,
+    request_id: str = "",
 ):
     """Yield NDJSON events for transcript, tools, text tokens, incremental WAV audio, and summary.
 
@@ -120,21 +167,26 @@ def _stream_agent_and_tts(
     t_agent_start = time.perf_counter()
     out_q: queue.Queue = queue.Queue()
     stop = threading.Event()
-    tts_pool = ThreadPoolExecutor(max_workers=1)  # one worker keeps chunks in order
+    cancel_session_streams(session_id)  # a new query supersedes any unfinished one for this session
+    _register_stream(session_id, request_id, stop)
+    # Sentences are synthesized in parallel and may finish out of order; each carries its position
+    # so the generator below can release them to the client in speaking order.
+    tts_pool = ThreadPoolExecutor(max_workers=tts_worker_count())
     tts_futures: list = []
 
-    def _run_tts_sentence(sentence_text: str):
+    def _run_tts_sentence(position: int, sentence_text: str):
         if stop.is_set():
             return
+        wav_bytes = None
         try:
             wav_bytes = speak_to_wav_bytes(sentence_text)
         except Exception as exc:  # TTS failure should not kill the text answer
             out_q.put(("tts_error", str(exc)))
-            return
-        if wav_bytes:
-            out_q.put(("audio", (sentence_text, wav_bytes)))
+        # Always report the position (even with no audio) so later sentences are not held back.
+        out_q.put(("audio", (position, sentence_text, wav_bytes)))
 
     def _produce():
+        agent_iter = None
         try:
             agent_iter = iter(stream_agent_events(prompt, session_id=session_id))
             while not stop.is_set():
@@ -151,7 +203,9 @@ def _stream_agent_and_tts(
 
                 if ev["type"] == "sentence":
                     if speak and TTS_ENABLED:
-                        tts_futures.append(tts_pool.submit(_run_tts_sentence, ev["text"]))
+                        tts_futures.append(
+                            tts_pool.submit(_run_tts_sentence, len(tts_futures), ev["text"])
+                        )
                 elif ev["type"] == "done":
                     t_agent_ms = int((time.perf_counter() - t_agent_start) * 1000)
                     for future in tts_futures:  # let queued audio finish before "done"
@@ -162,6 +216,8 @@ def _stream_agent_and_tts(
         except Exception as exc:
             out_q.put(("error", str(exc)))
         finally:
+            if agent_iter is not None and stop.is_set():
+                agent_iter.close()  # abandon the in-flight LLM stream instead of letting it run on
             out_q.put(("end", None))
 
     producer = threading.Thread(target=_produce, daemon=True)
@@ -169,6 +225,8 @@ def _stream_agent_and_tts(
 
     chunk_counter = 0
     first_audio_ms: int | None = None
+    next_position = 0  # next sentence the client is due to hear
+    finished_audio: dict[int, tuple[str, bytes | None]] = {}  # synthesized early, waiting its turn
     try:
         while True:
             kind, payload = out_q.get()
@@ -182,18 +240,24 @@ def _stream_agent_and_tts(
             elif kind == "action":
                 yield _ndjson({"event": "action", **payload})
             elif kind == "audio":
-                text, wav_bytes = payload
-                if first_audio_ms is None:
-                    first_audio_ms = int((time.perf_counter() - t_start) * 1000)
-                yield _ndjson(
-                    {
-                        "event": "audio_chunk",
-                        "index": chunk_counter,
-                        "text": text,
-                        "audio_b64": base64.b64encode(wav_bytes).decode("ascii"),
-                    }
-                )
-                chunk_counter += 1
+                position, text, wav_bytes = payload
+                finished_audio[position] = (text, wav_bytes)
+                while next_position in finished_audio:
+                    text, wav_bytes = finished_audio.pop(next_position)
+                    next_position += 1
+                    if not wav_bytes:
+                        continue  # nothing to say for this sentence (empty or failed)
+                    if first_audio_ms is None:
+                        first_audio_ms = int((time.perf_counter() - t_start) * 1000)
+                    yield _ndjson(
+                        {
+                            "event": "audio_chunk",
+                            "index": chunk_counter,
+                            "text": text,
+                            "audio_b64": base64.b64encode(wav_bytes).decode("ascii"),
+                        }
+                    )
+                    chunk_counter += 1
             elif kind == "done":
                 ev, t_agent_ms = payload
                 yield _ndjson(
@@ -215,6 +279,7 @@ def _stream_agent_and_tts(
                 yield _ndjson({"event": "error", "detail": payload})
     finally:
         stop.set()  # client disconnected or finished: stop queued TTS work
+        _unregister_stream(session_id, stop)
         tts_pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -235,6 +300,16 @@ def health():
 def reset_chat_session(payload: SessionRequest):
     reset_session(payload.session_id)
     return {"status": "reset", "session_id": payload.session_id}
+
+
+@router.post("/session/cancel")
+def cancel_chat_session(payload: SessionRequest):
+    """Stop any response (text and speech) still being generated for this session."""
+    return {
+        "status": "cancelled",
+        "session_id": payload.session_id,
+        "cancelled": cancel_session_streams(payload.session_id, payload.request_id),
+    }
 
 
 @router.post("/chat")
@@ -269,7 +344,7 @@ def chat(payload: ChatRequest):
 
 
 @router.post("/chat/stream")
-def chat_stream(payload: ChatRequest):
+def chat_stream(payload: ChatRequest, request: Request):
     message = payload.message.strip()
     if not message:
         raise HTTPException(400, "Message cannot be empty.")
@@ -280,6 +355,7 @@ def chat_stream(payload: ChatRequest):
             session_id=payload.session_id,
             speak=payload.speak,
             t_start=t_start,
+            request_id=request.headers.get("x-request-id", ""),
         ),
         media_type="application/x-ndjson",
     )
@@ -401,10 +477,12 @@ def voice(
 
 @router.post("/voice/stream")
 def voice_stream(
+    request: Request,
     file: UploadFile = File(...),
     session_id: str = Form("default"),
     speak: bool = Form(True),
 ):
+    request_id = request.headers.get("x-request-id", "")
     cleanup_old_audio(AUDIO_DIR)
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     audio_path = AUDIO_DIR / f"{uuid4().hex}_{Path(file.filename or 'audio.webm').name}"
@@ -443,6 +521,7 @@ def voice_stream(
                 "text": transcript,
                 "language": stt_info["language"],
             },
+            request_id=request_id,
         )
 
     return StreamingResponse(_generate(), media_type="application/x-ndjson")
