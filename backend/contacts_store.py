@@ -4,9 +4,9 @@ import re
 import threading
 from uuid import uuid4
 
-from backend.config import ROOT_DIR
+from backend.config import DATA_DIR
 
-CONTACTS_FILE = ROOT_DIR / "data" / "contacts.json"
+CONTACTS_FILE = DATA_DIR / "contacts.json"
 _LOCK = threading.RLock()
 
 

@@ -1,7 +1,7 @@
 {
   "name": "Voice AI Agent",
   "short_name": "VoiceAgent",
-  "description": "Local-first voice and text AI assistant powered by LangChain, Faster-Whisper, and Kokoro TTS.",
+  "description": "Voice and text AI assistant powered by LangChain and Groq.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

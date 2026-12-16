@@ -2,9 +2,9 @@ from collections import Counter
 import math
 import re
 from langchain_core.prompts import ChatPromptTemplate
-from backend.config import RAG_SCORE_THRESHOLD, RETRIEVAL_K
+from backend.config import RETRIEVAL_K
 from backend.llm.model import get_llm
-from backend.rag.store import iter_stored_documents, load_store
+from backend.rag.store import iter_stored_documents
 
 RAG_PROMPT = ChatPromptTemplate.from_messages([
     (
@@ -58,81 +58,25 @@ def _bm25_scores(query: str, docs: list, k1: float = 1.5, b: float = 0.75) -> di
     return scores
 
 
-def retrieve_documents_with_scores(
-    question: str,
-    k: int = RETRIEVAL_K,
-    min_score: float = RAG_SCORE_THRESHOLD,
-):
-    """Hybrid dense (FAISS) + lexical (BM25) retrieval returning (Document, score) pairs."""
-    store = load_store()
-    if store is None or not question.strip():
+def retrieve_documents_with_scores(question: str, k: int = RETRIEVAL_K):
+    """Keyword (BM25) retrieval returning (Document, score) pairs."""
+    docs = iter_stored_documents()
+    if not docs or not question.strip():
         return []
-
-    candidate_k = max(k * 2, 6)
-    try:
-        raw_hits = store.similarity_search_with_score(question, k=candidate_k)
-        dense_hits = [(doc, 1.0 / (1.0 + max(float(dist), 0.0))) for doc, dist in raw_hits]
-    except Exception:
-        dense_hits = [(d, 0.5) for d in store.similarity_search(question, k=candidate_k)]
-
-    all_docs = iter_stored_documents()
-    bm25_map = _bm25_scores(question, all_docs)
-    max_bm25 = max(bm25_map.values(), default=0.0)
-
-    def _doc_key(doc) -> tuple:
-        return (
-            doc.metadata.get("doc_id", ""),
-            doc.metadata.get("source", ""),
-            doc.metadata.get("start_index", -1),
-            doc.page_content[:80],
-        )
-
-    combined: dict[tuple, tuple[object, float, float]] = {}
-    for doc, dense_score in dense_hits:
-        key = _doc_key(doc)
-        combined[key] = (doc, float(dense_score), 0.0)
-
-    if max_bm25 > 0:
-        top_lexical = sorted(bm25_map.items(), key=lambda x: x[1], reverse=True)[:candidate_k]
-        for idx, raw_bm25 in top_lexical:
-            doc = all_docs[idx]
-            norm_bm25 = raw_bm25 / max_bm25
-            key = _doc_key(doc)
-            if key in combined:
-                prev_doc, dense_score, _ = combined[key]
-                combined[key] = (prev_doc, dense_score, norm_bm25)
-            else:
-                combined[key] = (doc, 0.0, norm_bm25)
-
-    scored = []
-    for doc, dense_score, norm_bm25 in combined.values():
-        # Combine semantic similarity with lexical bonus; keep items meeting threshold or strong exact match.
-        hybrid_score = 0.75 * max(dense_score, 0.0) + 0.25 * norm_bm25
-        if dense_score >= min_score or norm_bm25 >= 0.65:
-            scored.append((doc, hybrid_score))
-
-    scored.sort(key=lambda item: item[1], reverse=True)
-    return scored[:k]
-
-
-def retrieve_documents(question: str, k: int = RETRIEVAL_K, min_score: float = RAG_SCORE_THRESHOLD):
-    """Retrieve relevant document chunks using hybrid search."""
-    return [doc for doc, _ in retrieve_documents_with_scores(question, k=k, min_score=min_score)]
+    scores = _bm25_scores(question, docs)
+    if not scores:
+        # Requests such as "summarise my file" share no words with it: offer its opening passages.
+        return [(doc, 0.0) for doc in docs[:k]]
+    top = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:k]
+    return [(docs[idx], score) for idx, score in top]
 
 
 def answer_from_documents(question: str):
     """Answer a question strictly from indexed documents with source citations."""
-    store = load_store()
-    if store is None:
-        return {
-            "answer": "No indexed documents found. Upload a PDF, TXT, or MD file first.",
-            "sources": [],
-        }
-
-    docs = retrieve_documents(question)
+    docs = [doc for doc, _ in retrieve_documents_with_scores(question)]
     if not docs:
         return {
-            "answer": "I couldn't find relevant information about that in your uploaded documents.",
+            "answer": "No indexed documents found. Upload a PDF, TXT, or MD file first.",
             "sources": [],
         }
 

@@ -23,7 +23,8 @@ const state = {
   activeSources: [],
   decodeChain: Promise.resolve(),
   playbackGen: 0, // bumped on every stop; queued decode/play work from an older generation is dropped
-  pendingDecodes: 0,
+  speechPending: 0,
+  utterances: [], // held so the browser does not drop them before they end
   openedTabs: {},
 };
 
@@ -84,23 +85,9 @@ function updateStopButton() {
 
 function stopAudioPlayback() {
   state.playbackGen += 1;
-  state.audioQueue.forEach((item) => URL.revokeObjectURL(item.url));
-  state.audioQueue = [];
-  if (state.currentAudio) {
-    const audio = state.currentAudio;
-    state.currentAudio = null; // cleared first so its onended/onerror can't start the next clip
-    audio.onended = null;
-    audio.onerror = null;
-    audio.pause();
-  }
-  state.activeSources.forEach((src) => {
-    src.onended = null;
-    try { src.stop(); } catch {}
-  });
-  state.activeSources = [];
-  state.nextPlayTime = 0;
-  state.pendingDecodes = 0;
-  state.decodeChain = Promise.resolve();
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+  state.utterances = [];
+  state.speechPending = 0;
   state.isPlayingAudio = false;
   updateStopButton();
   if (!state.isRecording && !state.isBusy) {
@@ -139,126 +126,39 @@ function stopEverything() {
   }
 }
 
-function base64ToUint8Array(b64) {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-function base64ToBlobUrl(b64, mime = "audio/wav") {
-  const bytes = base64ToUint8Array(b64);
-  return URL.createObjectURL(new Blob([bytes], { type: mime }));
-}
-
-function getPlaybackContext() {
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtx) return null;
-  if (!state.playCtx || state.playCtx.state === "closed") {
-    state.playCtx = new AudioCtx();
-  }
-  if (state.playCtx.state === "suspended") {
-    state.playCtx.resume().catch(() => {});
-  }
-  return state.playCtx;
-}
-
-function enqueueAudioBase64(b64) {
-  if (!b64) return;
-  const ctx = getPlaybackContext();
-  if (!ctx) {
-    const url = base64ToBlobUrl(b64);
-    state.audioQueue.push({ url });
-    if (!state.isPlayingAudio) {
-      playNextAudio();
-    }
-    return;
-  }
-
+// Speak one sentence with the browser's built-in voice; the browser queues them in order.
+function speakText(text) {
+  if (!window.speechSynthesis || !text) return;
   const gen = state.playbackGen;
-  state.isPlayingAudio = true;
-  state.pendingDecodes += 1;
-  updateStopButton();
-  setOrbState("speaking", "Speaking...");
-
-  const bytes = base64ToUint8Array(b64);
-  state.decodeChain = state.decodeChain
-    .then(async () => {
-      if (gen !== state.playbackGen) return; // stopped while queued
-      const audioBuf = await ctx.decodeAudioData(bytes.buffer.slice(0));
-      if (gen !== state.playbackGen) return; // stopped while decoding
-
-      const src = ctx.createBufferSource();
-      src.buffer = audioBuf;
-      src.connect(ctx.destination);
-
-      const now = ctx.currentTime;
-      const startAt = Math.max(now + 0.02, state.nextPlayTime);
-      state.nextPlayTime = startAt + audioBuf.duration;
-
-      state.activeSources.push(src);
-      src.onended = () => {
-        if (gen !== state.playbackGen) return;
-        state.activeSources = state.activeSources.filter((s) => s !== src);
-        // Only go idle when nothing is playing and no later chunk is still being decoded.
-        if (state.activeSources.length === 0 && state.pendingDecodes === 0) {
-          state.isPlayingAudio = false;
-          state.nextPlayTime = 0;
-          updateStopButton();
-          if (!state.isRecording && !state.isBusy) {
-            setOrbState("", "Tap the orb or press Space to speak");
-          }
-        }
-      };
-      src.start(startAt);
-      state.pendingDecodes = Math.max(0, state.pendingDecodes - 1);
-    })
-    .catch(() => {
-      if (gen !== state.playbackGen) return;
-      state.pendingDecodes = Math.max(0, state.pendingDecodes - 1);
-      // Fallback to HTML5 Audio if decodeAudioData fails on a chunk
-      const url = base64ToBlobUrl(b64);
-      state.audioQueue.push({ url });
-      if (!state.currentAudio) {
-        playNextAudio();
-      }
-    });
-}
-
-function playNextAudio() {
-  if (state.audioQueue.length === 0) {
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = "en-US";
+  const finish = () => {
+    if (gen !== state.playbackGen) return; // stopped by the user
+    state.speechPending = Math.max(0, state.speechPending - 1);
+    if (state.speechPending > 0) return;
+    state.utterances = [];
     state.isPlayingAudio = false;
-    state.currentAudio = null;
     updateStopButton();
     if (!state.isRecording && !state.isBusy) {
       setOrbState("", "Tap the orb or press Space to speak");
     }
-    return;
-  }
-
-  const next = state.audioQueue.shift();
-  const audio = new Audio(next.url);
-  state.currentAudio = audio;
+  };
+  utterance.onend = finish;
+  utterance.onerror = finish;
+  state.utterances.push(utterance);
+  state.speechPending += 1;
   state.isPlayingAudio = true;
   updateStopButton();
   setOrbState("speaking", "Speaking...");
-
-  const cleanupAndNext = () => {
-    URL.revokeObjectURL(next.url);
-    if (state.currentAudio === audio) {
-      playNextAudio();
-    }
-  };
-  audio.onended = cleanupAndNext;
-  audio.onerror = cleanupAndNext;
-  audio.play().catch(() => {
-    if (state.currentAudio !== audio) return; // stopped by the user, not blocked by the browser
-    setOrbState("", "Audio blocked by browser — click Replay on message");
-    cleanupAndNext();
-  });
+  window.speechSynthesis.speak(utterance);
 }
+
+// Phones only allow speech that follows a tap, so unlock it on the first one.
+document.addEventListener(
+  "pointerdown",
+  () => window.speechSynthesis && window.speechSynthesis.speak(new SpeechSynthesisUtterance("")),
+  { once: true }
+);
 
 function appendMessage(role, initialText = "") {
   if (el.emptyState) el.emptyState.classList.add("hidden");
@@ -304,7 +204,7 @@ function executePwaAction(act) {
   }
 }
 
-function addAssistantMeta(container, { tools = [], timings = null, audioChunks = [], actions = [] }) {
+function addAssistantMeta(container, { tools = [], timings = null, sentences = [], actions = [] }) {
   const meta = document.createElement("div");
   meta.className = "msg-meta";
 
@@ -337,14 +237,14 @@ function addAssistantMeta(container, { tools = [], timings = null, audioChunks =
     }
   }
 
-  if (audioChunks.length > 0) {
+  if (sentences.length > 0) {
     const replay = document.createElement("button");
     replay.type = "button";
     replay.className = "replay-btn";
     replay.textContent = "Replay voice";
     replay.onclick = () => {
       stopAudioPlayback();
-      audioChunks.forEach((b64) => enqueueAudioBase64(b64));
+      sentences.forEach(speakText);
     };
     meta.appendChild(replay);
   }
@@ -402,7 +302,7 @@ async function runStreamingRequest(url, fetchOptions, { userBubble = null } = {}
   let userMsg = userBubble;
   let assistantMsg = null;
   let assistantText = "";
-  const audioChunks = [];
+  const sentences = [];
   const pwaActions = [];
 
   try {
@@ -439,9 +339,9 @@ async function runStreamingRequest(url, fetchOptions, { userBubble = null } = {}
           el.liveCaption.classList.remove("hidden");
         }
         el.messages.scrollTop = el.messages.scrollHeight;
-      } else if (ev.event === "audio_chunk") {
-        audioChunks.push(ev.audio_b64);
-        enqueueAudioBase64(ev.audio_b64);
+      } else if (ev.event === "speech") {
+        sentences.push(ev.text);
+        speakText(ev.text);
       } else if (ev.event === "action") {
         pwaActions.push(ev);
         executePwaAction(ev);
@@ -458,7 +358,7 @@ async function runStreamingRequest(url, fetchOptions, { userBubble = null } = {}
         addAssistantMeta(assistantMsg.container, {
           tools: ev.tools_used || [],
           timings: ev.timings_ms || null,
-          audioChunks,
+          sentences,
           actions: pwaActions,
         });
       } else if (ev.event === "error") {
@@ -980,7 +880,7 @@ async function refreshHealth() {
     if (llm.reachable && llm.model_ready) {
       el.healthDot.className = "brand-dot ok";
       const label = llm.provider && llm.provider !== "ollama" ? `${llm.provider} · ${llm.model}` : llm.model;
-      el.healthText.textContent = `Ready · ${label} · Whisper ${d.whisper_model}`;
+      el.healthText.textContent = `Ready · ${label} · lite`;
     } else if (llm.provider === "ollama" && llm.reachable) {
       el.healthDot.className = "brand-dot";
       el.healthText.textContent = `Ollama running, pull model: ollama pull ${llm.model}`;

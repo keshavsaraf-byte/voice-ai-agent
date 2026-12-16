@@ -37,178 +37,39 @@ def test_chat_endpoint(monkeypatch):
     assert data["session_id"] == "s1"
 
 
-def test_voice_empty_transcript_rejected(monkeypatch):
+def test_voice_stream_reports_silence(monkeypatch):
     monkeypatch.setattr(
         "backend.api.routes.transcribe_detailed",
-        lambda _p: {"text": "", "language": "en", "language_probability": 0.0},
+        lambda _n, _a: {"text": "", "language": "en"},
     )
-    resp = client.post(
-        "/api/voice",
-        files={"file": ("test.webm", b"fakeaudio", "audio/webm")},
-        data={"session_id": "s1"},
-    )
-    assert resp.status_code == 422
+    resp = client.post("/api/voice/stream", files={"file": ("t.wav", b"fakeaudio", "audio/wav")})
+    events = [json.loads(line) for line in resp.text.strip().splitlines()]
+    assert events == [{"event": "error", "detail": events[0]["detail"]}]
+    assert "No speech detected" in events[0]["detail"]
 
 
-def test_voice_success_returns_transcript_text_and_audio(monkeypatch):
+def test_voice_stream_emits_transcript_tokens_speech_and_done(monkeypatch):
     monkeypatch.setattr(
         "backend.api.routes.transcribe_detailed",
-        lambda _p: {"text": "What is 6 times 7?", "language": "en", "language_probability": 0.99},
-    )
-    monkeypatch.setattr(
-        "backend.api.routes.run_agent",
-        lambda msg, session_id="default": {"response": "6 times 7 is 42.", "tools_used": ["calculator"]},
-    )
-
-    def _fake_tts(text, out_path):
-        from pathlib import Path
-        p = Path(out_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(b"RIFFfakewav")
-        return str(p)
-
-    monkeypatch.setattr("backend.api.routes.speak_to_file", _fake_tts)
-
-    resp = client.post(
-        "/api/voice",
-        files={"file": ("test.webm", b"fakeaudio", "audio/webm")},
-        data={"session_id": "s1"},
-    )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["transcript"] == "What is 6 times 7?"
-    assert data["response"] == "6 times 7 is 42."
-    assert data["tools_used"] == ["calculator"]
-    assert data["audio_url"].startswith("/api/audio/")
-
-    audio_resp = client.get(data["audio_url"])
-    assert audio_resp.status_code == 200
-    assert audio_resp.content == b"RIFFfakewav"
-
-
-def test_voice_stream_emits_transcript_tokens_audio_and_done(monkeypatch):
-    monkeypatch.setattr(
-        "backend.api.routes.transcribe_detailed",
-        lambda _p: {"text": "Hello", "language": "en", "language_probability": 0.98},
+        lambda _n, _a: {"text": "Hello", "language": "en"},
     )
 
     def _fake_stream(prompt, session_id="default"):
-        yield {"type": "token", "text": "Hi there! "}
-        yield {"type": "sentence", "text": "Hi there!"}
-        yield {"type": "done", "response": "Hi there!", "tools_used": []}
+        yield {"type": "token", "text": "**Hi** there! "}
+        yield {"type": "sentence", "text": "**Hi** there!"}
+        yield {"type": "done", "response": "**Hi** there!", "tools_used": []}
 
     monkeypatch.setattr("backend.api.routes.stream_agent_events", _fake_stream)
-    monkeypatch.setattr("backend.api.routes.speak_to_wav_bytes", lambda _t: b"WAVBYTES")
 
     resp = client.post(
         "/api/voice/stream",
-        files={"file": ("test.webm", b"fakeaudio", "audio/webm")},
+        files={"file": ("test.wav", b"fakeaudio", "audio/wav")},
         data={"session_id": "s2", "speak": "true"},
     )
     assert resp.status_code == 200
     events = [json.loads(line) for line in resp.text.strip().splitlines() if line.strip()]
-    event_types = [e["event"] for e in events]
-    assert "transcript" in event_types
-    assert "token" in event_types
-    assert "audio_chunk" in event_types
-    assert event_types[-1] == "done"
-    done_ev = events[-1]
-    assert done_ev["response"] == "Hi there!"
-
-
-def test_stream_flushes_audio_while_agent_is_still_busy(monkeypatch):
-    """Audio for sentence 1 must be sent before the (slow) agent finishes sentence 2."""
-    import time
-
-    monkeypatch.setattr(
-        "backend.api.routes.transcribe_detailed",
-        lambda _p: {"text": "Hello", "language": "en", "language_probability": 0.98},
-    )
-    stamps = {}
-
-    def _slow_stream(prompt, session_id="default"):
-        yield {"type": "sentence", "text": "First sentence here."}
-        time.sleep(0.6)  # LLM still generating
-        yield {"type": "sentence", "text": "Second sentence here."}
-        yield {"type": "done", "response": "First sentence here. Second sentence here.", "tools_used": []}
-
-    monkeypatch.setattr("backend.api.routes.stream_agent_events", _slow_stream)
-    monkeypatch.setattr("backend.api.routes.speak_to_wav_bytes", lambda t: b"WAV:" + t.encode())
-
-    t0 = time.perf_counter()
-    with client.stream(
-        "POST",
-        "/api/voice/stream",
-        files={"file": ("t.webm", b"fakeaudio", "audio/webm")},
-        data={"session_id": "s3", "speak": "true"},
-    ) as resp:
-        events = []
-        for line in resp.iter_lines():
-            if not line.strip():
-                continue
-            ev = json.loads(line)
-            events.append(ev)
-            if ev["event"] == "audio_chunk" and "first_audio" not in stamps:
-                stamps["first_audio"] = time.perf_counter() - t0
-    assert [e["index"] for e in events if e["event"] == "audio_chunk"] == [0, 1]
-    assert events[-1]["event"] == "done"
-    assert stamps["first_audio"] < 0.5
-
-
-def test_parallel_tts_audio_is_delivered_in_speaking_order(monkeypatch):
-    """Sentence 1 finishes synthesizing last, but must still reach the client first."""
-    import time
-    from backend.api import routes
-
-    delays = {"First sentence here.": 0.4, "Second sentence here.": 0.05, "Third sentence here.": 0.05}
-
-    def _agent(prompt, session_id="default"):
-        for text in delays:
-            yield {"type": "sentence", "text": text}
-        yield {"type": "done", "response": " ".join(delays), "tools_used": []}
-
-    def _slow_first(text):
-        time.sleep(delays[text])
-        return b"WAV:" + text.encode()
-
-    monkeypatch.setattr(routes, "stream_agent_events", _agent)
-    monkeypatch.setattr(routes, "speak_to_wav_bytes", _slow_first)
-    monkeypatch.setattr(routes, "tts_worker_count", lambda: 3)
-
-    events = [json.loads(line) for line in routes._stream_agent_and_tts(
-        "hi", "order-s1", True, time.perf_counter()
-    )]
-    chunks = [e for e in events if e["event"] == "audio_chunk"]
-    assert [c["text"] for c in chunks] == list(delays)
-    assert [c["index"] for c in chunks] == [0, 1, 2]
-    assert events[-1]["event"] == "done"
-
-
-def test_failed_sentence_does_not_block_later_audio(monkeypatch):
-    import time
-    from backend.api import routes
-
-    def _agent(prompt, session_id="default"):
-        yield {"type": "sentence", "text": "Broken sentence here."}
-        yield {"type": "sentence", "text": "Good sentence here."}
-        yield {"type": "done", "response": "x", "tools_used": []}
-
-    def _tts(text):
-        if text.startswith("Broken"):
-            raise RuntimeError("synthesis failed")
-        return b"WAV"
-
-    monkeypatch.setattr(routes, "stream_agent_events", _agent)
-    monkeypatch.setattr(routes, "speak_to_wav_bytes", _tts)
-    monkeypatch.setattr(routes, "tts_worker_count", lambda: 2)
-
-    events = [json.loads(line) for line in routes._stream_agent_and_tts(
-        "hi", "order-s2", True, time.perf_counter()
-    )]
-    kinds = [e["event"] for e in events]
-    assert "error" in kinds  # the failure is reported...
-    assert [e["text"] for e in events if e["event"] == "audio_chunk"] == ["Good sentence here."]
-    assert kinds[-1] == "done"  # ...and the reply still completes
+    assert [e["event"] for e in events] == ["transcript", "token", "speech", "done"]
+    assert events[2]["text"] == "Hi there!"  # markdown is removed before speaking
 
 
 def _endless_agent(closed):

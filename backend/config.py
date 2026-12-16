@@ -42,33 +42,27 @@ OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-VECTOR_STORE_DIR = str(ROOT_DIR / os.getenv("VECTOR_STORE_DIR", "data/vector_store"))
 CHUNK_SIZE = _env_int("CHUNK_SIZE", 800)
 CHUNK_OVERLAP = _env_int("CHUNK_OVERLAP", 120)
 RETRIEVAL_K = _env_int("RETRIEVAL_K", 4)
-RAG_SCORE_THRESHOLD = _env_float("RAG_SCORE_THRESHOLD", 0.30)
 
 AGENT_MAX_STEPS = _env_int("AGENT_MAX_STEPS", 20)
 SESSION_HISTORY_LIMIT = _env_int("SESSION_HISTORY_LIMIT", 12)
 
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
-WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
-WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "").strip() or None
-STT_PROVIDER = os.getenv("STT_PROVIDER", "auto").strip().lower()
 
+# Speech is produced by the visitor's browser; this turns it on or off.
 TTS_ENABLED = _env_bool("TTS_ENABLED", True)
-KOKORO_VOICE = os.getenv("KOKORO_VOICE", "af_sarah")
-KOKORO_MODEL_DIR = ROOT_DIR / "data" / "models" / "kokoro"
-# auto = use the full-precision model if it has been downloaded, else the int8 one (much slower on CPU)
-KOKORO_MODEL = os.getenv("KOKORO_MODEL", "auto").strip().lower()  # auto | fp32 | int8
-KOKORO_THREADS = _env_int("KOKORO_THREADS", 0)  # ONNX threads per synthesis worker; 0 = auto
-KOKORO_WORKERS = _env_int("KOKORO_WORKERS", 0)  # sentences synthesized in parallel; 0 = auto
-PRELOAD_MODELS = _env_bool("PRELOAD_MODELS", False)
+# Set this before sharing the URL; empty means no password.
+APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
+# Used by the date/time tool, because cloud servers run on UTC.
+APP_TIMEZONE = os.getenv("APP_TIMEZONE", "Asia/Kolkata").strip()
 
-MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 20)
+# Vercel rejects request bodies above about 4.5 MB.
+MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 4)
 AUDIO_TTL_SECONDS = _env_int("AUDIO_TTL_SECONDS", 600)
 
-AUDIO_DIR = ROOT_DIR / "data" / "audio"
-DOCUMENTS_DIR = ROOT_DIR / "data" / "documents"
+# Vercel only allows writing to /tmp, and what is written there does not last.
+DATA_DIR = Path("/tmp/voice-agent") if os.getenv("VERCEL") else ROOT_DIR / "data"
+DOCUMENTS_DIR = DATA_DIR / "documents"
+DOCUMENT_STORE_FILE = DATA_DIR / "document_index.json"

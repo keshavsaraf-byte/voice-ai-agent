@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="VoiceAgent">
   <title>Voice AI Agent</title>
-  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
   <link rel="icon" type="image/png" href="/icons/icon-192.png">
   <link rel="stylesheet" href="style.css">
@@ -69,7 +69,7 @@
         <div class="messages" id="messages">
           <div class="empty-state" id="emptyState">
             <p class="empty-title">Ask anything by voice or text</p>
-            <p class="empty-sub">Your questions are transcribed locally with Whisper, answered by LangChain + Ollama (with web, Wikipedia, math, time, and your uploaded docs), and spoken back via Kokoro TTS.</p>
+            <p class="empty-sub">Your questions are transcribed with Whisper on Groq, answered by LangChain (with web, Wikipedia, math, time, and your uploaded docs), and spoken by your browser's voice.</p>
             <div class="suggestion-row">
               <button class="chip" type="button" data-prompt="What is today's date and time?">Today's date &amp; time</button>
               <button class="chip" type="button" data-prompt="Calculate (144 * 25) + sqrt(625)">Quick math</button>

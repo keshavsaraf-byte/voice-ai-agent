@@ -1,5 +1,4 @@
 from functools import lru_cache
-from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 from backend import config
 
@@ -71,6 +70,8 @@ def get_llm():
     """Return a cached LangChain chat model (Groq/OpenAI/Gemini if keyed, else local Ollama)."""
     spec = resolve_llm_config()
     if spec["provider"] == "ollama":
+        from langchain_ollama import ChatOllama  # local use only; not installed on Vercel
+
         return ChatOllama(
             model=spec["model"],
             base_url=spec["base_url"],
