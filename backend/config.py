@@ -34,7 +34,7 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
@@ -49,16 +49,22 @@ CHUNK_OVERLAP = _env_int("CHUNK_OVERLAP", 120)
 RETRIEVAL_K = _env_int("RETRIEVAL_K", 4)
 RAG_SCORE_THRESHOLD = _env_float("RAG_SCORE_THRESHOLD", 0.30)
 
-AGENT_MAX_STEPS = _env_int("AGENT_MAX_STEPS", 8)
+AGENT_MAX_STEPS = _env_int("AGENT_MAX_STEPS", 20)
 SESSION_HISTORY_LIMIT = _env_int("SESSION_HISTORY_LIMIT", 12)
 
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "").strip() or None
+STT_PROVIDER = os.getenv("STT_PROVIDER", "auto").strip().lower()
 
 TTS_ENABLED = _env_bool("TTS_ENABLED", True)
-POCKET_TTS_VOICE = os.getenv("POCKET_TTS_VOICE", "alba")
+KOKORO_VOICE = os.getenv("KOKORO_VOICE", "af_sarah")
+KOKORO_MODEL_DIR = ROOT_DIR / "data" / "models" / "kokoro"
+# auto = use the full-precision model if it has been downloaded, else the int8 one (much slower on CPU)
+KOKORO_MODEL = os.getenv("KOKORO_MODEL", "auto").strip().lower()  # auto | fp32 | int8
+KOKORO_THREADS = _env_int("KOKORO_THREADS", 0)  # ONNX threads per synthesis worker; 0 = auto
+KOKORO_WORKERS = _env_int("KOKORO_WORKERS", 0)  # sentences synthesized in parallel; 0 = auto
 PRELOAD_MODELS = _env_bool("PRELOAD_MODELS", False)
 
 MAX_UPLOAD_MB = _env_int("MAX_UPLOAD_MB", 20)

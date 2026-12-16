@@ -2,16 +2,25 @@ from concurrent.futures import ThreadPoolExecutor
 import base64
 import json
 from pathlib import Path
+import queue
+import threading
 import time
 from uuid import uuid4
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel
 
 from backend.agent.executor import reset_session, run_agent, stream_agent_events
+from backend.contacts_store import (
+    delete_contact,
+    import_contacts,
+    list_contacts,
+    upsert_contact,
+)
 from backend.llm.model import resolve_llm_config
+from backend.tools.pwa_actions import init_pwa_action_queue, reset_pwa_action_queue
 from backend.config import (
     AUDIO_DIR,
     DOCUMENTS_DIR,
@@ -30,6 +39,7 @@ from backend.speech.tts import (
     cleanup_old_audio,
     speak_to_file,
     speak_to_wav_bytes,
+    tts_worker_count,
 )
 
 router = APIRouter()
@@ -43,10 +53,65 @@ class ChatRequest(BaseModel):
 
 class SessionRequest(BaseModel):
     session_id: str = "default"
+    request_id: str = ""  # only used by /session/cancel: the request to stop (empty = all of them)
+
+
+class ContactRequest(BaseModel):
+    name: str
+    phone_number: str
+    label: str = "Mobile"
+
+
+class ContactImportRequest(BaseModel):
+    contacts: list[ContactRequest]
 
 
 def _ndjson(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False) + "\n"
+
+
+# Streams still running per session ({stop event: request id}). A disconnected client cannot
+# interrupt the blocking queue read in the response generator, so "Stop" is delivered explicitly
+# (POST /api/session/cancel) and a new request supersedes any unfinished one for the same session.
+# Cancels name the request they target, so one that is delayed in transit cannot kill a newer
+# request; a cancel that arrives before its stream has started (e.g. during transcription) is
+# remembered and honoured when the stream registers.
+_ACTIVE_STREAMS: dict[str, dict[threading.Event, str]] = {}
+_CANCELLED_REQUESTS: dict[str, None] = {}  # insertion-ordered, trimmed to the most recent ids
+_MAX_CANCELLED_REMEMBERED = 256
+_ACTIVE_STREAMS_LOCK = threading.Lock()
+
+
+def _register_stream(session_id: str, request_id: str, stop: threading.Event) -> None:
+    with _ACTIVE_STREAMS_LOCK:
+        if request_id and request_id in _CANCELLED_REQUESTS:
+            stop.set()
+        _ACTIVE_STREAMS.setdefault(session_id, {})[stop] = request_id
+
+
+def _unregister_stream(session_id: str, stop: threading.Event) -> None:
+    with _ACTIVE_STREAMS_LOCK:
+        streams = _ACTIVE_STREAMS.get(session_id)
+        if streams is not None:
+            streams.pop(stop, None)
+            if not streams:
+                del _ACTIVE_STREAMS[session_id]
+
+
+def cancel_session_streams(session_id: str, request_id: str = "") -> int:
+    """Stop the named request of a session, or every running stream of it when no id is given."""
+    with _ACTIVE_STREAMS_LOCK:
+        streams = _ACTIVE_STREAMS.get(session_id, {})
+        if request_id:
+            _CANCELLED_REQUESTS[request_id] = None
+            while len(_CANCELLED_REQUESTS) > _MAX_CANCELLED_REMEMBERED:
+                del _CANCELLED_REQUESTS[next(iter(_CANCELLED_REQUESTS))]
+            targets = [event for event, rid in streams.items() if rid == request_id]
+        else:
+            targets = list(streams)
+    for event in targets:
+        event.set()
+    return len(targets)
 
 
 def _check_ollama_status() -> dict:
@@ -88,80 +153,134 @@ def _stream_agent_and_tts(
     t_start: float,
     stt_ms: int = 0,
     transcript_event: dict | None = None,
+    request_id: str = "",
 ):
-    """Yield NDJSON events for transcript, tools, text tokens, incremental WAV audio, and summary."""
+    """Yield NDJSON events for transcript, tools, text tokens, incremental WAV audio, and summary.
+
+    The agent runs in a producer thread and TTS in a worker; both push into one queue that this
+    generator drains, so audio is flushed the instant it is synthesized instead of waiting for
+    the next LLM token to arrive.
+    """
     if transcript_event is not None:
         yield _ndjson(transcript_event)
 
     t_agent_start = time.perf_counter()
-    first_audio_ms: int | None = None
-    tts_futures: list[tuple[int, str, object]] = []
-    sent_idx = 0
+    out_q: queue.Queue = queue.Queue()
+    stop = threading.Event()
+    cancel_session_streams(session_id)  # a new query supersedes any unfinished one for this session
+    _register_stream(session_id, request_id, stop)
+    # Sentences are synthesized in parallel and may finish out of order; each carries its position
+    # so the generator below can release them to the client in speaking order.
+    tts_pool = ThreadPoolExecutor(max_workers=tts_worker_count())
+    tts_futures: list = []
 
-    def _drain_ready_tts(wait_all: bool = False):
-        nonlocal sent_idx, first_audio_ms
-        out = []
-        while sent_idx < len(tts_futures):
-            idx, text, future = tts_futures[sent_idx]
-            if not wait_all and not future.done():
+    def _run_tts_sentence(position: int, sentence_text: str):
+        if stop.is_set():
+            return
+        wav_bytes = None
+        try:
+            wav_bytes = speak_to_wav_bytes(sentence_text)
+        except Exception as exc:  # TTS failure should not kill the text answer
+            out_q.put(("tts_error", str(exc)))
+        # Always report the position (even with no audio) so later sentences are not held back.
+        out_q.put(("audio", (position, sentence_text, wav_bytes)))
+
+    def _produce():
+        agent_iter = None
+        try:
+            agent_iter = iter(stream_agent_events(prompt, session_id=session_id))
+            while not stop.is_set():
+                act_token, act_queue = init_pwa_action_queue()
+                try:
+                    ev = next(agent_iter)
+                except StopIteration:
+                    break
+                finally:
+                    reset_pwa_action_queue(act_token)
+
+                for act in act_queue:
+                    out_q.put(("action", act))
+
+                if ev["type"] == "sentence":
+                    if speak and TTS_ENABLED:
+                        tts_futures.append(
+                            tts_pool.submit(_run_tts_sentence, len(tts_futures), ev["text"])
+                        )
+                elif ev["type"] == "done":
+                    t_agent_ms = int((time.perf_counter() - t_agent_start) * 1000)
+                    for future in tts_futures:  # let queued audio finish before "done"
+                        future.result()
+                    out_q.put(("done", (ev, t_agent_ms)))
+                    continue
+                out_q.put(("event", ev))
+        except Exception as exc:
+            out_q.put(("error", str(exc)))
+        finally:
+            if agent_iter is not None and stop.is_set():
+                agent_iter.close()  # abandon the in-flight LLM stream instead of letting it run on
+            out_q.put(("end", None))
+
+    producer = threading.Thread(target=_produce, daemon=True)
+    producer.start()
+
+    chunk_counter = 0
+    first_audio_ms: int | None = None
+    next_position = 0  # next sentence the client is due to hear
+    finished_audio: dict[int, tuple[str, bytes | None]] = {}  # synthesized early, waiting its turn
+    try:
+        while True:
+            kind, payload = out_q.get()
+            if kind == "end":
                 break
-            wav_bytes = future.result()
-            if wav_bytes:
-                if first_audio_ms is None:
-                    first_audio_ms = int((time.perf_counter() - t_start) * 1000)
-                out.append(
-                    _ndjson(
+            if kind == "event":
+                if payload["type"] == "tool":
+                    yield _ndjson({"event": "tool", "name": payload["name"]})
+                elif payload["type"] == "token":
+                    yield _ndjson({"event": "token", "text": payload["text"]})
+            elif kind == "action":
+                yield _ndjson({"event": "action", **payload})
+            elif kind == "audio":
+                position, text, wav_bytes = payload
+                finished_audio[position] = (text, wav_bytes)
+                while next_position in finished_audio:
+                    text, wav_bytes = finished_audio.pop(next_position)
+                    next_position += 1
+                    if not wav_bytes:
+                        continue  # nothing to say for this sentence (empty or failed)
+                    if first_audio_ms is None:
+                        first_audio_ms = int((time.perf_counter() - t_start) * 1000)
+                    yield _ndjson(
                         {
                             "event": "audio_chunk",
-                            "index": idx,
+                            "index": chunk_counter,
                             "text": text,
                             "audio_b64": base64.b64encode(wav_bytes).decode("ascii"),
                         }
                     )
+                    chunk_counter += 1
+            elif kind == "done":
+                ev, t_agent_ms = payload
+                yield _ndjson(
+                    {
+                        "event": "done",
+                        "response": ev["response"],
+                        "spoken_text": clean_text_for_speech(ev["response"]),
+                        "tools_used": ev["tools_used"],
+                        "session_id": session_id,
+                        "timings_ms": {
+                            "stt": stt_ms,
+                            "agent": t_agent_ms,
+                            "first_audio": first_audio_ms,
+                            "total": int((time.perf_counter() - t_start) * 1000),
+                        },
+                    }
                 )
-            sent_idx += 1
-        return out
-
-    with ThreadPoolExecutor(max_workers=1) as tts_pool:
-        try:
-            for ev in stream_agent_events(prompt, session_id=session_id):
-                ev_type = ev["type"]
-                if ev_type == "tool":
-                    yield _ndjson({"event": "tool", "name": ev["name"]})
-                elif ev_type == "token":
-                    yield _ndjson({"event": "token", "text": ev["text"]})
-                    for msg in _drain_ready_tts(wait_all=False):
-                        yield msg
-                elif ev_type == "sentence":
-                    if speak and TTS_ENABLED:
-                        idx = len(tts_futures)
-                        sentence = ev["text"]
-                        future = tts_pool.submit(speak_to_wav_bytes, sentence)
-                        tts_futures.append((idx, sentence, future))
-                    for msg in _drain_ready_tts(wait_all=False):
-                        yield msg
-                elif ev_type == "done":
-                    t_agent_ms = int((time.perf_counter() - t_agent_start) * 1000)
-                    for msg in _drain_ready_tts(wait_all=True):
-                        yield msg
-                    total_ms = int((time.perf_counter() - t_start) * 1000)
-                    yield _ndjson(
-                        {
-                            "event": "done",
-                            "response": ev["response"],
-                            "spoken_text": clean_text_for_speech(ev["response"]),
-                            "tools_used": ev["tools_used"],
-                            "session_id": session_id,
-                            "timings_ms": {
-                                "stt": stt_ms,
-                                "agent": t_agent_ms,
-                                "first_audio": first_audio_ms,
-                                "total": total_ms,
-                            },
-                        }
-                    )
-        except Exception as exc:
-            yield _ndjson({"event": "error", "detail": str(exc)})
+            elif kind in {"error", "tts_error"}:
+                yield _ndjson({"event": "error", "detail": payload})
+    finally:
+        stop.set()  # client disconnected or finished: stop queued TTS work
+        _unregister_stream(session_id, stop)
+        tts_pool.shutdown(wait=False, cancel_futures=True)
 
 
 @router.get("/health")
@@ -170,7 +289,7 @@ def health():
     return {
         "status": "ok",
         "llm": llm_status,
-        "ollama": llm_status if llm_status.get("provider") == "ollama" else _check_ollama_status(),
+        "ollama": llm_status if llm_status.get("provider") == "ollama" else {"provider": "ollama", "reachable": False},
         "tts_enabled": TTS_ENABLED,
         "whisper_model": WHISPER_MODEL,
         "documents_indexed": len(list_documents()),
@@ -183,13 +302,27 @@ def reset_chat_session(payload: SessionRequest):
     return {"status": "reset", "session_id": payload.session_id}
 
 
+@router.post("/session/cancel")
+def cancel_chat_session(payload: SessionRequest):
+    """Stop any response (text and speech) still being generated for this session."""
+    return {
+        "status": "cancelled",
+        "session_id": payload.session_id,
+        "cancelled": cancel_session_streams(payload.session_id, payload.request_id),
+    }
+
+
 @router.post("/chat")
 def chat(payload: ChatRequest):
     message = payload.message.strip()
     if not message:
         raise HTTPException(400, "Message cannot be empty.")
     t_start = time.perf_counter()
-    agent_out = run_agent(message, session_id=payload.session_id)
+    act_token, act_queue = init_pwa_action_queue()
+    try:
+        agent_out = run_agent(message, session_id=payload.session_id)
+    finally:
+        reset_pwa_action_queue(act_token)
     response_text = agent_out["response"]
 
     audio_url = None
@@ -203,6 +336,7 @@ def chat(payload: ChatRequest):
     return {
         "response": response_text,
         "tools_used": agent_out["tools_used"],
+        "actions": act_queue,
         "session_id": payload.session_id,
         "audio_url": audio_url,
         "timings_ms": {"total": int((time.perf_counter() - t_start) * 1000)},
@@ -210,7 +344,7 @@ def chat(payload: ChatRequest):
 
 
 @router.post("/chat/stream")
-def chat_stream(payload: ChatRequest):
+def chat_stream(payload: ChatRequest, request: Request):
     message = payload.message.strip()
     if not message:
         raise HTTPException(400, "Message cannot be empty.")
@@ -221,6 +355,7 @@ def chat_stream(payload: ChatRequest):
             session_id=payload.session_id,
             speak=payload.speak,
             t_start=t_start,
+            request_id=request.headers.get("x-request-id", ""),
         ),
         media_type="application/x-ndjson",
     )
@@ -303,7 +438,11 @@ def voice(
             raise HTTPException(422, "No speech detected in the recording. Please try again.")
 
         t_agent = time.perf_counter()
-        agent_out = run_agent(transcript, session_id=session_id)
+        act_token, act_queue = init_pwa_action_queue()
+        try:
+            agent_out = run_agent(transcript, session_id=session_id)
+        finally:
+            reset_pwa_action_queue(act_token)
         agent_ms = int((time.perf_counter() - t_agent) * 1000)
         response_text = agent_out["response"]
 
@@ -318,6 +457,7 @@ def voice(
             "response": response_text,
             "spoken_text": clean_text_for_speech(response_text),
             "tools_used": agent_out["tools_used"],
+            "actions": act_queue,
             "session_id": session_id,
             "audio_url": f"/api/audio/{output_path.name}" if spoken_path and output_path.exists() else None,
             "timings_ms": {
@@ -337,10 +477,12 @@ def voice(
 
 @router.post("/voice/stream")
 def voice_stream(
+    request: Request,
     file: UploadFile = File(...),
     session_id: str = Form("default"),
     speak: bool = Form(True),
 ):
+    request_id = request.headers.get("x-request-id", "")
     cleanup_old_audio(AUDIO_DIR)
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     audio_path = AUDIO_DIR / f"{uuid4().hex}_{Path(file.filename or 'audio.webm').name}"
@@ -379,6 +521,7 @@ def voice_stream(
                 "text": transcript,
                 "language": stt_info["language"],
             },
+            request_id=request_id,
         )
 
     return StreamingResponse(_generate(), media_type="application/x-ndjson")
@@ -390,3 +533,34 @@ def get_audio(filename: str):
     if not path.exists():
         raise HTTPException(404, "Audio file not found.")
     return FileResponse(path, media_type="audio/wav")
+
+
+@router.get("/contacts")
+def get_contacts():
+    return {"contacts": list_contacts()}
+
+
+@router.post("/contacts")
+def add_or_update_contact(payload: ContactRequest):
+    try:
+        contact = upsert_contact(
+            name=payload.name,
+            phone_number=payload.phone_number,
+            label=payload.label,
+        )
+        return {"contact": contact}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post("/contacts/import")
+def bulk_import_contacts(payload: ContactImportRequest):
+    count = import_contacts([c.model_dump() for c in payload.contacts])
+    return {"imported": count, "contacts": list_contacts()}
+
+
+@router.delete("/contacts/{contact_id}")
+def remove_contact(contact_id: str):
+    if not delete_contact(contact_id):
+        raise HTTPException(404, "Contact not found.")
+    return {"status": "deleted", "contact_id": contact_id}

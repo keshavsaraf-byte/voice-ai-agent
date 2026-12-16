@@ -8,3 +8,4 @@ data/audio/*
 !data/audio/.gitkeep
 data/vector_store/*
 !data/vector_store/.gitkeep
+data/contacts.json

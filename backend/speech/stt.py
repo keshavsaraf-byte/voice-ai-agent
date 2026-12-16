@@ -4,10 +4,21 @@ from pathlib import Path
 import av
 import faster_whisper.audio as _fw_audio
 from faster_whisper import WhisperModel
+import httpx
 import numpy as np
 from scipy.io.wavfile import read as wav_read
 from scipy.signal import resample_poly
-from backend.config import WHISPER_COMPUTE_TYPE, WHISPER_DEVICE, WHISPER_LANGUAGE, WHISPER_MODEL
+from backend.config import (
+    GROQ_API_KEY,
+    STT_PROVIDER,
+    WHISPER_COMPUTE_TYPE,
+    WHISPER_DEVICE,
+    WHISPER_LANGUAGE,
+    WHISPER_MODEL,
+)
+
+GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_STT_MODEL = "whisper-large-v3-turbo"
 
 
 def _patch_pyav_metadata_errors() -> None:
@@ -74,13 +85,49 @@ def get_whisper():
     )
 
 
+def _transcribe_groq(path: Path) -> dict | None:
+    """Use Groq's whisper-large-v3-turbo API for sub-300ms transcription when keyed."""
+    if not GROQ_API_KEY:
+        return None
+    data = {
+        "model": GROQ_STT_MODEL,
+        "response_format": "verbose_json",
+        "temperature": "0",
+    }
+    if WHISPER_LANGUAGE:
+        data["language"] = WHISPER_LANGUAGE
+    try:
+        with open(path, "rb") as handle:
+            resp = httpx.post(
+                GROQ_STT_URL,
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                data=data,
+                files={"file": (path.name, handle, "application/octet-stream")},
+                timeout=15.0,
+            )
+        resp.raise_for_status()
+        payload = resp.json()
+        return {
+            "text": (payload.get("text") or "").strip(),
+            "language": payload.get("language") or WHISPER_LANGUAGE,
+            "language_probability": 1.0,
+        }
+    except Exception:
+        return None
+
+
 def transcribe_detailed(audio_path: str) -> dict:
     """Transcribe an audio file and return text plus detected language metadata."""
     path = Path(audio_path)
     if not path.exists() or path.stat().st_size == 0:
         return {"text": "", "language": WHISPER_LANGUAGE, "language_probability": 0.0}
 
-    kwargs = {"vad_filter": True, "beam_size": 2}
+    if STT_PROVIDER in {"auto", "groq"} and GROQ_API_KEY:
+        groq_out = _transcribe_groq(path)
+        if groq_out is not None:
+            return groq_out
+
+    kwargs = {"vad_filter": False, "beam_size": 1, "condition_on_previous_text": False}
     if WHISPER_LANGUAGE:
         kwargs["language"] = WHISPER_LANGUAGE
 

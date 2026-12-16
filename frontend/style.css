@@ -34,7 +34,7 @@ html, body {
   max-width: 920px;
   height: 100%;
   margin: 0 auto;
-  padding: 16px 18px;
+  padding: calc(16px + env(safe-area-inset-top)) 18px calc(16px + env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -425,6 +425,42 @@ html, body {
   color: #fff;
 }
 
+.action-btn {
+  border: 1px solid rgba(59, 130, 246, 0.55);
+  background: rgba(59, 130, 246, 0.16);
+  color: #bfdbfe;
+  border-radius: 8px;
+  padding: 3px 9px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.action-btn:hover {
+  background: rgba(59, 130, 246, 0.28);
+  color: #ffffff;
+}
+
+.contact-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.contact-form input {
+  background: #050608;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 11px;
+  color: var(--text);
+  font-size: 0.86rem;
+  outline: none;
+}
+
+.contact-form input:focus {
+  border-color: var(--border-strong);
+}
+
 .composer-wrap {
   flex-shrink: 0;
 }
@@ -555,4 +591,19 @@ html, body {
 .doc-sub {
   font-size: 0.74rem;
   color: var(--muted);
+}
+
+@media (max-width: 600px) {
+  .app-shell {
+    padding: calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom));
+    gap: 10px;
+  }
+
+  .topbar {
+    padding: 10px 12px;
+  }
+
+  .msg {
+    max-width: 92%;
+  }
 }

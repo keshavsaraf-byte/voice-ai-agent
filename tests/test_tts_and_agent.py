@@ -86,3 +86,19 @@ def test_llm_falls_back_to_ollama_without_keys(monkeypatch):
     spec = model_mod.resolve_llm_config()
     assert spec["provider"] == "ollama"
     assert spec["model"] == cfg_mod.OLLAMA_MODEL
+
+
+def test_eager_splitter_releases_first_clause_early():
+    text = "Paris is the capital of France, and it sits on the Seine"
+    ready, rem = _pop_complete_sentences(text, eager=True)
+    assert ready == ["Paris is the capital of France,"]
+    assert rem == "and it sits on the Seine"
+    # Short fragments are never spoken on their own.
+    assert _pop_complete_sentences("Sure, here is the quick answer to your question", eager=True)[0] == []
+
+
+def test_eager_splitter_cuts_long_unpunctuated_text():
+    text = "this is a long run of words without any punctuation at all that keeps going on and on"
+    ready, rem = _pop_complete_sentences(text, eager=True)
+    assert len(ready) == 1 and 30 <= len(ready[0]) <= 56
+    assert (ready[0] + " " + rem).split() == text.split()
