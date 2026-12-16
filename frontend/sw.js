@@ -1,4 +1,4 @@
-const CACHE_NAME = "voice-agent-pwa-v7";
+const CACHE_NAME = "voice-agent-pwa-v8";
 const APP_SHELL = [
   "/",
   "/index.html",
